@@ -5,6 +5,12 @@ on:
   schedule:
     - cron: '13 0,6,12,18 * * *' # UTC; 6 saatlik yedek
   workflow_dispatch:
+    inputs:
+      run_on_startup:
+        description: 'Baslangicta hemen 1 tweet dene'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   actions: write
@@ -66,6 +72,7 @@ jobs:
           TWITTER_SESSION_PATH: auth.json
           TWITTER_HEADLESS: 'false'
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+          APP_SCHEDULER_RUN_ON_STARTUP: ${{ inputs.run_on_startup || 'false' }}
         run: |
           timeout -k 15s 330m bash -c '
             while true; do

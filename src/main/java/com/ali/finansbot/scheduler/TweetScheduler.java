@@ -3,6 +3,8 @@ package com.ali.finansbot.scheduler;
 import com.ali.finansbot.service.FinansService;
 import com.ali.finansbot.service.TwitterClient;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -17,15 +19,26 @@ public class TweetScheduler {
 
     private final FinansService finansService;
     private final TwitterClient twitterClient;
+    private final boolean runOnStartup;
 
     private final DecimalFormat df2 = new DecimalFormat("#,##0.00");
     private final DecimalFormat df0 = new DecimalFormat("#,##0");
 
     public TweetScheduler(FinansService finansService,
             TwitterClient twitterClient,
-            @Value("${app.scheduler.cron:0 0 * * * *}") String cron) {
+            @Value("${app.scheduler.cron:0 0 * * * *}") String cron,
+            @Value("${app.scheduler.run-on-startup:false}") boolean runOnStartup) {
         this.finansService = finansService;
         this.twitterClient = twitterClient;
+        this.runOnStartup = runOnStartup;
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void onReady() {
+        if (runOnStartup) {
+            System.out.println("[Scheduler] 🚀 run-on-startup aktif, test tweeti hemen gönderiliyor...");
+            run();
+        }
     }
 
     @Scheduled(cron = "${app.scheduler.cron:0 0 * * * *}", zone = "Europe/Istanbul")

@@ -34,10 +34,35 @@ public class TwitterClient {
     /** Tweet gönderimi arasındaki retry sayısı */
     private static final int MAX_RETRIES = 2;
 
-    private static final String COMPOSE_SELECTOR =
-            "[data-testid='primaryColumn'] div[data-testid^='tweetTextarea'], div[data-testid^='tweetTextarea']";
-    private static final String COMPOSE_FALLBACK_SELECTOR =
-            "div[data-testid^='tweetTextarea'], div[role='textbox'][data-testid]";
+    private static final String DIALOG_COMPOSE_SELECTOR = String.join(", ",
+            "[role='dialog'] [data-testid^='tweetTextarea']",
+            "[role='dialog'] div[role='textbox'][contenteditable='true']",
+            "[role='dialog'] [contenteditable='true']",
+            "[role='dialog'] textarea"
+    );
+    private static final String PAGE_COMPOSE_SELECTOR = String.join(", ",
+            "[data-testid='primaryColumn'] div[data-testid^='tweetTextarea']",
+            "[data-testid='primaryColumn'] div[role='textbox'][contenteditable='true']",
+            "[data-testid='primaryColumn'] [contenteditable='true']",
+            "[data-testid='primaryColumn'] textarea",
+            "div[data-testid^='tweetTextarea']",
+            "div[role='textbox'][contenteditable='true']"
+    );
+    private static final String ANY_COMPOSE_SELECTOR = DIALOG_COMPOSE_SELECTOR + ", " + PAGE_COMPOSE_SELECTOR;
+    private static final String DIALOG_POST_BUTTON_SELECTOR = String.join(", ",
+            "[role='dialog'] button[data-testid='tweetButton']",
+            "[role='dialog'] button[data-testid='tweetButtonInline']",
+            "[role='dialog'] button:has-text('Gönderi')",
+            "[role='dialog'] button:has-text('Post')"
+    );
+    private static final String PAGE_POST_BUTTON_SELECTOR = String.join(", ",
+            "[data-testid='primaryColumn'] button[data-testid='tweetButtonInline']",
+            "[data-testid='primaryColumn'] button[data-testid='tweetButton']",
+            "[data-testid='primaryColumn'] button:has-text('Gönderi')",
+            "[data-testid='primaryColumn'] button:has-text('Post')",
+            "button[data-testid='tweetButton']",
+            "button[data-testid='tweetButtonInline']"
+    );
     private static final Path SCREENSHOT_DIR = Paths.get("debug-screenshots");
     private static final DateTimeFormatter TS_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
 
@@ -123,7 +148,8 @@ public class TwitterClient {
                 // NETWORKIDLE KALDIRILDI - Twitter arka planda sürekli veri çektiği için timeout'a düşürüyordu.
                 humanDelay(3000, 5000);
 
-                // --- 2) Oturum kontrolü ---
+                // --- 2) Cloudflare/interstitial beklemesi ve oturum kontrolü ---
+                waitForCloudflareIfPresent(page, 20000);
                 checkSessionState(page, "home");
 
                 // Cookie consent banner varsa kapat
@@ -132,24 +158,36 @@ public class TwitterClient {
                 // --- 3) Tweet compose alanına yaz ---
                 System.out.println("[Twitter] ✏️ Tweet yazılıyor...");
 
-                // Compose alanını bul — x.com'da birden fazla textbox olabilir (strict mode için .first() şart)
-                Locator composeBox = page.locator(COMPOSE_SELECTOR).first();
-
-                // Eğer compose box doğrudan görünmüyorsa, önce mevcut kutuyu dene, yoksa /compose/post sayfasına git
-                if (!composeBox.isVisible()) {
-                    Locator tweetInput = page.locator(COMPOSE_FALLBACK_SELECTOR).first();
-                    if (tweetInput.isVisible()) {
-                        tweetInput.click();
-                    } else {
-                        page.navigate("https://x.com/compose/post", new Page.NavigateOptions().setTimeout(60000));
-                        humanDelay(2000, 4000);
-                        checkSessionState(page, "compose");
-                        dismissCookieBanner(page);
-                    }
-                    composeBox = page.locator("div[data-testid^='tweetTextarea']").first();
+                boolean inDialog = false;
+                Locator composeBox = firstVisible(page, DIALOG_COMPOSE_SELECTOR);
+                if (composeBox != null) {
+                    inDialog = true;
+                } else {
+                    composeBox = firstVisible(page, PAGE_COMPOSE_SELECTOR);
                 }
 
-                composeBox.waitFor(new Locator.WaitForOptions().setTimeout(20000));
+                // Eğer /home üzerinde compose kutusu görünmüyorsa /compose/post sayfasına git
+                if (composeBox == null) {
+                    page.navigate("https://x.com/compose/post", new Page.NavigateOptions().setTimeout(60000));
+                    humanDelay(2000, 4000);
+                    waitForCloudflareIfPresent(page, 20000);
+                    checkSessionState(page, "compose");
+                    dismissCookieBanner(page);
+
+                    page.locator(ANY_COMPOSE_SELECTOR).first()
+                            .waitFor(new Locator.WaitForOptions().setTimeout(20000));
+
+                    composeBox = firstVisible(page, DIALOG_COMPOSE_SELECTOR);
+                    if (composeBox != null) {
+                        inDialog = true;
+                    } else {
+                        composeBox = page.locator(ANY_COMPOSE_SELECTOR).first();
+                    }
+                }
+
+                System.out.println("[Twitter] 🎯 Compose kutusu bulundu (dialog=" + inDialog + "): "
+                        + describeElement(composeBox));
+
                 composeBox.click();
                 humanDelay(500, 1000);
 
@@ -161,8 +199,13 @@ public class TwitterClient {
                 // --- 4) Post butonuna bas ---
                 System.out.println("[Twitter] 📤 Tweet gönderiliyor...");
                 try {
-                    Locator postButton = page.locator("button[data-testid='tweetButtonInline'], button[data-testid='tweetButton']").first();
-                    postButton.waitFor(new Locator.WaitForOptions().setTimeout(10000));
+                    String btnSelector = inDialog ? DIALOG_POST_BUTTON_SELECTOR : PAGE_POST_BUTTON_SELECTOR;
+                    Locator postButton = firstVisible(page, btnSelector);
+                    if (postButton == null) {
+                        postButton = page.locator(DIALOG_POST_BUTTON_SELECTOR + ", " + PAGE_POST_BUTTON_SELECTOR).first();
+                        postButton.waitFor(new Locator.WaitForOptions().setTimeout(10000));
+                    }
+                    System.out.println("[Twitter] 🎯 Gönder butonu bulundu: " + describeElement(postButton));
                     postButton.click();
                 } catch (Exception e) {
                     System.out.println("[Twitter] ⚠️ Post butonu bulunamadı, Ctrl+Enter ile gönderim deneniyor...");
@@ -176,12 +219,18 @@ public class TwitterClient {
 
                 // --- 5) Başarı kontrolü ---
                 // Post sonrası hata mesajı var mı kontrol et
-                Locator errorToast = page.locator("[data-testid='toast']");
+                Locator errorToast = page.locator("[data-testid='toast']").first();
                 if (errorToast.isVisible()) {
                     String toastText = errorToast.textContent();
-                    if (toastText != null && toastText.toLowerCase().contains("error")) {
+                    System.out.println("[Twitter] 🔔 Toast mesajı: " + toastText);
+                    if (toastText != null && toastText.toLowerCase(Locale.ROOT).contains("error")) {
                         throw new RuntimeException("Tweet hatası: " + toastText);
                     }
+                }
+
+                // Dialog hâlâ açıksa gönderim tamamlanmamış olabilir
+                if (inDialog && page.locator(DIALOG_COMPOSE_SELECTOR).first().isVisible()) {
+                    throw new RuntimeException("Gönder sonrası compose penceresi hâlâ açık kaldı");
                 }
 
                 // --- 6) Session güncelle ---
@@ -248,12 +297,80 @@ public class TwitterClient {
         return false;
     }
 
+    private void waitForCloudflareIfPresent(Page page, long maxWaitMs) {
+        long deadline = System.currentTimeMillis() + maxWaitMs;
+        while (System.currentTimeMillis() < deadline) {
+            String title = safeTitle(page).toLowerCase(Locale.ROOT);
+            if (!title.contains("bir dakika") && !title.contains("just a moment")) {
+                return;
+            }
+            System.out.println("[Twitter] ⏳ Cloudflare kontrol ekranı bekleniyor... title=" + safeTitle(page));
+            sleep(2000);
+        }
+    }
+
+    private Locator firstVisible(Page page, String selector) {
+        try {
+            Locator loc = page.locator(selector).locator("visible=true").first();
+            if (loc.count() > 0) {
+                return loc;
+            }
+        } catch (Exception ignored) {
+            // Seçici eşleşmezse null dön
+        }
+        return null;
+    }
+
+    private String describeElement(Locator locator) {
+        try {
+            Object info = locator.evaluate("""
+                    el => ({
+                        tag: el.tagName,
+                        role: el.getAttribute('role'),
+                        testid: el.getAttribute('data-testid'),
+                        contenteditable: el.getAttribute('contenteditable'),
+                        ariaLabel: el.getAttribute('aria-label'),
+                        text: (el.innerText || '').trim().slice(0, 40),
+                        disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true'
+                    })
+                    """);
+            return String.valueOf(info);
+        } catch (Exception e) {
+            return "<describe failed: " + e.getMessage() + ">";
+        }
+    }
+
     private void saveFailureDiagnostics(Page page) {
         System.out.printf("[Twitter] 🔎 Hata anı URL: %s | Title: %s%n", safeUrl(page), safeTitle(page));
         try {
+            Object domSummary = page.evaluate("""
+                    () => {
+                        const pick = (sel) => Array.from(document.querySelectorAll(sel)).slice(0, 12).map(el => ({
+                            tag: el.tagName,
+                            role: el.getAttribute('role'),
+                            testid: el.getAttribute('data-testid'),
+                            ce: el.getAttribute('contenteditable'),
+                            aria: el.getAttribute('aria-label'),
+                            placeholder: el.getAttribute('placeholder'),
+                            text: (el.innerText || '').trim().slice(0, 30),
+                            vis: !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+                        }));
+                        return {
+                            dialogs: document.querySelectorAll('[role="dialog"]').length,
+                            textboxes: pick('[role="textbox"], [contenteditable="true"], textarea'),
+                            tweetTestIds: pick('[data-testid*="tweet" i], [data-testid*="post" i], [data-testid*="compose" i]'),
+                            dialogButtons: pick('[role="dialog"] button')
+                        };
+                    }
+                    """);
+            System.out.println("[Twitter] 🧩 DOM özeti: " + domSummary);
+        } catch (Exception domErr) {
+            System.out.println("[Twitter] ⚠️ DOM özeti alınamadı: " + domErr.getMessage());
+        }
+        try {
             Files.createDirectories(SCREENSHOT_DIR);
             Path screenshotPath = SCREENSHOT_DIR.resolve("twitter-error-" + LocalDateTime.now().format(TS_FORMAT) + ".png");
-            page.screenshot(new Page.ScreenshotOptions().setPath(screenshotPath).setFullPage(true));
+            page.screenshot(new Page.ScreenshotOptions().setPath(screenshotPath).setFullPage(false));
             System.out.println("[Twitter] 📸 Hata ekran görüntüsü kaydedildi: " + screenshotPath.toAbsolutePath());
         } catch (Exception screenshotErr) {
             System.out.println("[Twitter] ⚠️ Ekran görüntüsü alınamadı: " + screenshotErr.getMessage());
