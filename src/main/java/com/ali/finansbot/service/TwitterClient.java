@@ -1,14 +1,17 @@
 package com.ali.finansbot.service;
 
 import com.microsoft.playwright.*;
-import com.microsoft.playwright.options.LoadState;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.ThreadLocalRandom;
 
 /**
@@ -30,6 +33,19 @@ public class TwitterClient {
 
     /** Tweet gönderimi arasındaki retry sayısı */
     private static final int MAX_RETRIES = 2;
+
+    private static final String COMPOSE_SELECTOR =
+            "[data-testid='primaryColumn'] div[data-testid^='tweetTextarea'], div[data-testid^='tweetTextarea']";
+    private static final String COMPOSE_FALLBACK_SELECTOR =
+            "div[data-testid^='tweetTextarea'], div[role='textbox'][data-testid]";
+    private static final Path SCREENSHOT_DIR = Paths.get("debug-screenshots");
+    private static final DateTimeFormatter TS_FORMAT = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
+
+    private static class SessionException extends RuntimeException {
+        SessionException(String message) {
+            super(message);
+        }
+    }
 
     public TwitterClient(
             @Value("${twitter.session-path:auth.json}") String sessionPath,
@@ -56,6 +72,9 @@ public class TwitterClient {
             try {
                 doPostTweet(text, session);
                 return; // Başarılı
+            } catch (SessionException e) {
+                System.out.printf("[Twitter] ❌ Oturum hatası (tekrar denenmiyor): %s%n", e.getMessage());
+                return;
             } catch (Exception e) {
                 System.out.printf("[Twitter] ❌ Tweet gönderilemedi (deneme %d/%d): %s%n",
                         attempt, MAX_RETRIES, e.getMessage());
@@ -105,14 +124,7 @@ public class TwitterClient {
                 humanDelay(3000, 5000);
 
                 // --- 2) Oturum kontrolü ---
-                String currentUrl = page.url();
-                if (currentUrl.contains("/login") || currentUrl.contains("/i/flow/login")) {
-                    System.out.println("[Twitter] ❌ SESSION EXPIRED! auth.json süresi dolmuş.");
-                    System.out.println("[Twitter] ⚠️ SessionGenerator'ı tekrar çalıştırıp yeni auth.json oluşturun.");
-                    System.out.println("[Twitter] Komut: mvn exec:java -Dexec.mainClass=com.ali.finansbot.util.SessionGenerator");
-                    browser.close();
-                    throw new RuntimeException("Session expired — yeniden giriş gerekiyor");
-                }
+                checkSessionState(page, "home");
 
                 // Cookie consent banner varsa kapat
                 dismissCookieBanner(page);
@@ -121,23 +133,23 @@ public class TwitterClient {
                 System.out.println("[Twitter] ✏️ Tweet yazılıyor...");
 
                 // Compose alanını bul — x.com'da birden fazla textbox olabilir (strict mode için .first() şart)
-                Locator composeBox = page.locator("[data-testid='primaryColumn'] div[data-testid='tweetTextarea_0'], div[data-testid='tweetTextarea_0']").first();
+                Locator composeBox = page.locator(COMPOSE_SELECTOR).first();
 
-                // Eğer compose box doğrudan görünmüyorsa, "Post" butonuna tıkla
+                // Eğer compose box doğrudan görünmüyorsa, önce mevcut kutuyu dene, yoksa /compose/post sayfasına git
                 if (!composeBox.isVisible()) {
-                    // Ana sayfadaki "What is happening?!" alanına tıkla
-                    Locator tweetInput = page.locator("div[data-testid='tweetTextarea_0'], div[role='textbox'][data-testid]").first();
+                    Locator tweetInput = page.locator(COMPOSE_FALLBACK_SELECTOR).first();
                     if (tweetInput.isVisible()) {
                         tweetInput.click();
                     } else {
-                        // Compose post sayfasına doğrudan git
                         page.navigate("https://x.com/compose/post", new Page.NavigateOptions().setTimeout(60000));
                         humanDelay(2000, 4000);
+                        checkSessionState(page, "compose");
+                        dismissCookieBanner(page);
                     }
-                    composeBox = page.locator("div[data-testid='tweetTextarea_0']").first();
+                    composeBox = page.locator("div[data-testid^='tweetTextarea']").first();
                 }
 
-                composeBox.waitFor(new Locator.WaitForOptions().setTimeout(10000));
+                composeBox.waitFor(new Locator.WaitForOptions().setTimeout(20000));
                 composeBox.click();
                 humanDelay(500, 1000);
 
@@ -179,9 +191,88 @@ public class TwitterClient {
 
                 System.out.println("[Twitter] ✅ Tweet başarıyla gönderildi! (Playwright)");
 
+            } catch (Exception e) {
+                saveFailureDiagnostics(page);
+                throw e;
             } finally {
                 browser.close();
             }
+        }
+    }
+
+    private void checkSessionState(Page page, String stage) {
+        String currentUrl = safeUrl(page);
+        String title = safeTitle(page);
+        System.out.printf("[Twitter] 🔎 Sayfa (%s): url=%s | title=%s%n", stage, currentUrl, title);
+
+        String lowerUrl = currentUrl.toLowerCase(Locale.ROOT);
+        if (isAccountChallengeUrl(lowerUrl)) {
+            System.out.println("[Twitter] ❌ HESAP DOĞRULAMA / KİLİT / ONAY SAYFASI algılandı.");
+            throw new SessionException("Hesap doğrulama veya kilit sayfasına yönlendirildi: " + currentUrl);
+        }
+
+        if (isLoginOrLoggedOutUrl(currentUrl, lowerUrl)) {
+            System.out.println("[Twitter] ❌ SESSION EXPIRED! auth.json süresi dolmuş veya geçersiz.");
+            System.out.println("[Twitter] ⚠️ SessionGenerator'ı tekrar çalıştırıp yeni auth.json oluşturun ve TWITTER_SESSION_B64 secret'ını güncelleyin.");
+            System.out.println("[Twitter] Komut: mvn exec:java -Dexec.mainClass=com.ali.finansbot.util.SessionGenerator");
+            throw new SessionException("Session expired — yeniden giriş gerekiyor (" + currentUrl + ")");
+        }
+    }
+
+    private boolean isAccountChallengeUrl(String lowerUrl) {
+        return lowerUrl.contains("/account/access")
+                || lowerUrl.contains("/i/flow/consent_flow")
+                || lowerUrl.contains("/account/login_verification");
+    }
+
+    private boolean isLoginOrLoggedOutUrl(String url, String lowerUrl) {
+        if (lowerUrl.contains("/login")
+                || lowerUrl.contains("/i/flow/login")
+                || lowerUrl.contains("/i/jf/onboarding")
+                || lowerUrl.contains("mode=login")
+                || lowerUrl.contains("redirect_after_login")) {
+            return true;
+        }
+        try {
+            URI uri = URI.create(url);
+            String host = uri.getHost() == null ? "" : uri.getHost().toLowerCase(Locale.ROOT);
+            String path = uri.getPath() == null ? "" : uri.getPath();
+            boolean isXHost = host.equals("x.com") || host.equals("www.x.com")
+                    || host.equals("twitter.com") || host.equals("www.twitter.com");
+            if (isXHost && (path.isEmpty() || path.equals("/"))) {
+                return true;
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Geçersiz URL ise yukarıdaki substring kontrolleri yeterlidir
+        }
+        return false;
+    }
+
+    private void saveFailureDiagnostics(Page page) {
+        System.out.printf("[Twitter] 🔎 Hata anı URL: %s | Title: %s%n", safeUrl(page), safeTitle(page));
+        try {
+            Files.createDirectories(SCREENSHOT_DIR);
+            Path screenshotPath = SCREENSHOT_DIR.resolve("twitter-error-" + LocalDateTime.now().format(TS_FORMAT) + ".png");
+            page.screenshot(new Page.ScreenshotOptions().setPath(screenshotPath).setFullPage(true));
+            System.out.println("[Twitter] 📸 Hata ekran görüntüsü kaydedildi: " + screenshotPath.toAbsolutePath());
+        } catch (Exception screenshotErr) {
+            System.out.println("[Twitter] ⚠️ Ekran görüntüsü alınamadı: " + screenshotErr.getMessage());
+        }
+    }
+
+    private String safeUrl(Page page) {
+        try {
+            return page.url();
+        } catch (Exception e) {
+            return "<unknown>";
+        }
+    }
+
+    private String safeTitle(Page page) {
+        try {
+            return page.title();
+        } catch (Exception e) {
+            return "<unknown>";
         }
     }
 
@@ -204,8 +295,12 @@ public class TwitterClient {
     private void dismissCookieBanner(Page page) {
         try {
             // X.com bazen cookie consent gösteriyor
-            Locator cookieBtn = page.locator("div[role='button']:has-text('Refuse non-essential cookies'), " +
-                    "div[role='button']:has-text('Gerekli olmayan çerezleri reddet')");
+            Locator cookieBtn = page.locator(
+                    "div[role='button']:has-text('Refuse non-essential cookies'), " +
+                    "button:has-text('Refuse non-essential cookies'), " +
+                    "div[role='button']:has-text('Gerekli olmayan çerezleri reddet'), " +
+                    "button:has-text('Gerekli olmayan çerezleri reddet')"
+            ).first();
             if (cookieBtn.isVisible()) {
                 cookieBtn.click();
                 humanDelay(1000, 2000);

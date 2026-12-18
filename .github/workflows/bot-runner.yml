@@ -65,6 +65,7 @@ jobs:
         env:
           TWITTER_SESSION_PATH: auth.json
           TWITTER_HEADLESS: 'false'
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
         run: |
           timeout -k 15s 330m bash -c '
             while true; do
@@ -77,6 +78,15 @@ jobs:
 
           pkill -f '[s]pring-boot' 2>/dev/null || true
           pkill -f '[X]vfb' 2>/dev/null || true
+
+      - name: Upload Failure Screenshots
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: twitter-debug-screenshots-${{ github.run_id }}
+          path: debug-screenshots/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Auto-Trigger Next Run
         if: ${{ !cancelled() }}
